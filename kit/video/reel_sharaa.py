@@ -62,7 +62,7 @@ def frame(n):
     arr = np.asarray(im).astype(np.float32)
     if kind == 'sweep': arr = C.light_sweep(arr, seg(t, TV1 - .6, TV1 + .6))
     if kind in (True, 'veo'): arr = arr * (1 - .4 * C.SCRIM)
-    arr = arr * C.VIGNETTE + C.rng.normal(0, 2.2, (H, W, 1)).astype(np.float32)
+    arr = arr * C.VIGNETTE + C.grain(2.2, n)
     im = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8)).convert('RGBA')
     tb = C.draw_text_block
     tb(im, t, 1.3, 3.6, 'التصميم', 'نموذج ثلاثي الأبعاد للمنتجع', '01')
@@ -85,5 +85,5 @@ if __name__ == '__main__':
         sys.exit()
     ff = subprocess.Popen(['ffmpeg', '-y', '-loglevel', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', f'{W}x{H}', '-r', str(FPS), '-i', '-',
                            '-c:v', 'libx264', '-preset', 'slow', '-crf', '16', '-pix_fmt', 'yuv420p', 'p09/reel-master.mp4'], stdin=subprocess.PIPE)
-    for n in range(int(DUR * FPS)): ff.stdin.write(frame(n).tobytes())
+    for fr in C.frames(frame, int(DUR * FPS)): ff.stdin.write(fr)
     ff.stdin.close(); ff.wait(); print('done')
