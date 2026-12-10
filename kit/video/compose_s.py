@@ -1,5 +1,5 @@
 """Composite the AF4AI palace film: 3D build frames + aligned AI renders + Arabic titles -> H.264."""
-import sys, os, math, subprocess, numpy as np
+import sys, os, math, subprocess, functools, numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
 FMT = sys.argv[1]                      # 16x9 | 9x16 | 4x5
@@ -18,7 +18,9 @@ F_LATIN = FD + 'ibm-plex-sans-arabic/files/ibm-plex-sans-arabic-latin-500-normal
 INK = (21, 32, 43); GOLD = (214, 166, 74); WHITE = (255, 255, 255); BG = (232, 236, 239)
 
 S = min(W, H) / 1080                               # type scale
-def font(path, px): return ImageFont.truetype(path, int(px * S))
+@functools.lru_cache(maxsize=None)
+def _truetype(path, size): return ImageFont.truetype(path, size)
+def font(path, px): return _truetype(path, int(px * S))          # cached: the intro card asks for a new size every frame
 fTitle, fSub, fTag = font(F_TITLE_AR, 64), font(F_BODY_AR, 30), font(F_LATIN, 22)
 fLogoBig, fLogoSmall, fUrl = font(F_LOGO, 120), font(F_LOGO, 34), font(F_LATIN, 30)
 fTagline = font(F_BODY_AR, 34)
@@ -50,6 +52,11 @@ def fit_src(im):
 def render_img(name):
     return load(f'p05/renders/{name}-aligned.png')
 
+@functools.lru_cache(maxsize=None)
+def render_fit(name):
+    """kenburns(render_img(name), 1.0) is the same image on every frame: compute it once. Treat the result as read-only."""
+    return kenburns(render_img(name), 1.0)
+
 def kenburns(im, scale, cx=.5, cy=.5):
     """Zoom into an image around (cx,cy) keeping the output size."""
     w, h = im.size; sw, sh = w / scale, h / scale
@@ -62,12 +69,27 @@ yy, xx = np.mgrid[0:H, 0:W]
 r = np.sqrt(((xx - W / 2) / (W / 2)) ** 2 + ((yy - H / 2) / (H / 2)) ** 2)
 VIGNETTE = (1 - 0.22 * np.clip(r - 0.55, 0, 1) ** 1.6)[..., None].astype(np.float32)
 SCRIM = np.clip((yy / H - 0.52) / 0.48, 0, 1)[..., None].astype(np.float32) ** 1.4
+DIAG = xx / W * 0.75 + yy / H * 0.25                 # light_sweep's band coordinate, computed once
 rng = np.random.default_rng(3)
+
+GRAIN_TILES, GRAIN_PAD = 4, 64
+_grain_bank = []
+def grain(sigma, n=None):
+    """Monochrome film grain, float32 (H, W, 1), ~N(0, sigma) per pixel.
+    Drawn from a small bank of pre-generated noise tiles at a random tile + offset per frame (about 20x cheaper than
+    new Gaussian noise every frame). With a frame number the pick is seeded per frame, so a parallel render
+    (AF4AI_JOBS) gives the same video as a sequential one."""
+    if not _grain_bank:
+        _grain_bank.extend(np.random.default_rng((3, 1000 + i)).standard_normal((H + GRAIN_PAD, W + GRAIN_PAD, 1), dtype=np.float32)
+                           for i in range(GRAIN_TILES))
+    g = rng if n is None else np.random.default_rng((3, n))
+    i, y, x = g.integers(GRAIN_TILES), g.integers(GRAIN_PAD), g.integers(GRAIN_PAD)
+    return _grain_bank[i][y:y + H, x:x + W] * np.float32(sigma)
 
 def light_sweep(arr, k):
     """Golden diagonal light band crossing the frame, k in 0..1."""
     if k <= 0 or k >= 1: return arr
-    pos = (xx / W * 0.75 + yy / H * 0.25) - (-0.35 + 1.7 * k)
+    pos = DIAG - (-0.35 + 1.7 * k)
     band = np.exp(-(pos / 0.11) ** 2)[..., None] * math.sin(math.pi * k)
     return arr + band * np.array([255, 214, 150], np.float32) * 0.38
 
@@ -94,10 +116,15 @@ def draw_text_block(img, t, t_in, t_out, title, sub=None, tag=None, on_photo=Fal
     if tag:
         tx = xr - lw - 16 * S if anchor_x == 'r' else xr
         d.text((tx if anchor_x == 'r' else xr, ly - 10 * S), tag, font=fTag, fill=GOLD + (int(255 * a),), anchor=('r' if anchor_x == 'r' else 'm') + 's')
-    if on_photo:
-        sh = layer.split()[3].filter(ImageFilter.GaussianBlur(10 * S)).point(lambda v: v * .55)
-        img.paste(Image.new('RGB', (W, H), (0, 0, 0)), (0, 0), sh)
-    img.alpha_composite(layer) if img.mode == 'RGBA' else img.paste(layer, (0, 0), layer)
+    bb = layer.getbbox()
+    if not bb: return
+    if on_photo:                                       # blur only the text's box plus the blur's reach, not the whole frame
+        m = int(math.ceil(10 * S * 3)) + 4
+        bb = (max(0, bb[0] - m), max(0, bb[1] - m), min(W, bb[2] + m), min(H, bb[3] + m))
+        sh = layer.crop(bb).split()[3].filter(ImageFilter.GaussianBlur(10 * S)).point(lambda v: v * .55)
+        img.paste((0, 0, 0, 255) if img.mode == 'RGBA' else (0, 0, 0), bb, sh)
+    part = layer.crop(bb)
+    img.alpha_composite(part, dest=bb[:2]) if img.mode == 'RGBA' else img.paste(part, bb[:2], part)
 
 def logo(d, cx, cy, f, alpha=255, dark_bg=True):
     parts = [('AF', WHITE if dark_bg else INK), ('4', GOLD), ('AI', WHITE if dark_bg else INK)]
@@ -105,7 +132,14 @@ def logo(d, cx, cy, f, alpha=255, dark_bg=True):
     for (p, c), w in zip(parts, widths):
         d.text((x, cy), p, font=f, fill=c + (alpha,), anchor='lm'); x += w
 
+_END_CARD = {}
 def card(t, kind):
+    if kind == 'end' and t >= 31.0:                    # fully faded in: identical from here on (read-only result)
+        if 'end' not in _END_CARD: _END_CARD['end'] = _card(31.0, 'end')
+        return _END_CARD['end']
+    return _card(t, kind)
+
+def _card(t, kind):
     img = Image.new('RGBA', (W, H), INK + (255,)); d = ImageDraw.Draw(img)
     if kind == 'intro':
         a = ease(seg(t, .15, .9)); sc = 0.94 + 0.06 * ease(seg(t, 0, 1.4))
@@ -129,7 +163,7 @@ def base_frame(t):
         k = ease(seg(t, 1.2, 2.0)); return Image.blend(card(t, 'intro'), frame3d(t), k), False
     if t < 21.0: return frame3d(t), False
     if t < 22.2:                                       # 3D -> photoreal, same camera
-        k = ease(seg(t, 21.0, 22.2)); ren = kenburns(render_img(FINAL), 1.0)
+        k = ease(seg(t, 21.0, 22.2)); ren = render_fit(FINAL)
         return Image.blend(frame3d(21.0), ren, k), 'sweep'
     if FMT == '16x9':
         if t < 25.6: return kenburns(render_img(FINAL), 1 + .05 * ease(seg(t, 22.2, 26.4))), True
@@ -155,7 +189,7 @@ def compose(n):
     arr = np.asarray(img).astype(np.float32)
     if photo == 'sweep': arr = light_sweep(arr, seg(t, 21.0, 22.4))
     if photo is True: arr = arr * (1 - .45 * SCRIM)        # legible white titles on the photos
-    arr = arr * VIGNETTE + rng.normal(0, 3.2, (H, W, 1)).astype(np.float32)
+    arr = arr * VIGNETTE + grain(3.2, n)
     img = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8)).convert('RGBA')
     # titles
     draw_text_block(img, t, 2.1, 6.4, 'الرفع المساحي', 'نبدأ من الأرض كما هي', '01')
@@ -172,6 +206,21 @@ def compose(n):
         logo(d, cx, cy, f, int(230 * ca), dark_bg=photo is True)
     return img.convert('RGB')
 
+def _rgb_bytes(args):
+    fn, n = args
+    return fn(n).tobytes()
+
+def frames(fn, total):
+    """Yield raw RGB frames in order. Set AF4AI_JOBS=N (e.g. the number of CPU cores) to compose N frames in parallel;
+    the default (1) is the plain sequential loop. fn must be a module-level function."""
+    jobs = int(os.environ.get('AF4AI_JOBS', '1') or 1)
+    if jobs <= 1:
+        for n in range(total): yield fn(n).tobytes()
+        return
+    import multiprocessing as mp
+    with mp.Pool(jobs) as pool:
+        yield from pool.imap(_rgb_bytes, ((fn, n) for n in range(total)), chunksize=2)
+
 if __name__ == '__main__':
     if PREVIEW:
         for t in [float(x) for x in sys.argv[3].split(',')]:
@@ -181,7 +230,7 @@ if __name__ == '__main__':
     ff = subprocess.Popen(['ffmpeg', '-y', '-loglevel', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', f'{W}x{H}', '-r', str(FPS), '-i', '-',
                            '-c:v', 'libx264', '-preset', 'slow', '-crf', '18', '-profile:v', 'high', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', out], stdin=subprocess.PIPE)
     total = int(DUR * FPS)
-    for n in range(total):
-        ff.stdin.write(compose(n).tobytes())
+    for n, fr in enumerate(frames(compose, total)):
+        ff.stdin.write(fr)
         if n % 48 == 0: print(f'{FMT} {n}/{total}', flush=True)
     ff.stdin.close(); ff.wait(); print('done', out)
