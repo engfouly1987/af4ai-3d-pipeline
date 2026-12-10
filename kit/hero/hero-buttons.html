@@ -297,7 +297,8 @@ async function start(){
      if(m.matrixWorld.determinant()<0)for(let i=0;i<idx.length;i+=3){const t=idx[i+1];idx[i+1]=idx[i+2];idx[i+2]=t}
      g.setIndex(new THREE.BufferAttribute(idx,1));g.applyMatrix4(m.matrixWorld);if(!na)g.computeVertexNormals();return g};
    for(const g of singles.values()){const mat=g[0].material;
-     if(mat.map){g.forEach(m=>{const c=m.clone();m.matrixWorld.decompose(c.position,c.quaternion,c.scale);out.add(c)});continue}
+     // textured meshes and one-off meshes stay as positioned clones: keeping their own origin keeps three's front-to-back sort, which coplanar site layers (road over asphalt/desert) rely on
+     if(mat.map||g.length===1){g.forEach(m=>{const c=m.clone();m.matrixWorld.decompose(c.position,c.quaternion,c.scale);out.add(c)});continue}
      const geos=g.map(toWorld);const merged=geos.length>1?mergeGeometries(geos,false):geos[0];
      if(merged){if(geos.length>1)geos.forEach(x=>x.dispose());out.add(new THREE.Mesh(merged,mat))}
      else geos.forEach(x=>out.add(new THREE.Mesh(x,mat)))}
