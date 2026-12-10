@@ -3,6 +3,9 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans+Arabic:wght@400;500;600&family=Reem+Kufi:wght@500;700&display=swap">
+<script type="importmap">{"imports":{"three":"/node_modules/three/build/three.module.min.js","three/addons/":"/node_modules/three/examples/jsm/"}}</script>
+<script id="af-preload">/* warm the 3D modules while the page parses; skipped in data-saver mode, like the 3D itself */
+{const c=navigator.connection||{};if(!c.saveData&&!/(^|-)2g|3g/.test(c.effectiveType||''))for(const u of ["/node_modules/three/build/three.module.min.js","/node_modules/three/examples/jsm/loaders/GLTFLoader.js"])document.head.appendChild(Object.assign(document.createElement('link'),{rel:'modulepreload',href:u}))}</script>
 <style>
 /* Layout: a sticky full-bleed stage; captions on the reading (right) side, an elevation rule on the left
    that reads the live construction level, like a section drawing's level scale. */
@@ -160,7 +163,6 @@ footer .inner{padding-block:20px 32px;border-top:1px solid var(--line);font-size
   </div>
 </section>
 
-<script type="importmap">{"imports":{"three":"/node_modules/three/build/three.module.js","three/addons/":"/node_modules/three/examples/jsm/"}}</script>
 <script type="module">
 const CFG={desktop:"sharaa.b64.txt",mobile:"sharaa.b64.txt",desktopSize:3487520,mobileSize:3487520,roofFix:false,procTrees:false,camScale:.75,mobScale:1.1,gndY:-0.6};
 const $=s=>document.querySelector(s);
@@ -205,11 +207,9 @@ else if(lite){loadTxt.textContent='وضع توفير البيانات مفعّل
 else start();
 
 async function start(){
-  
-  const THREE=await import('three');
-  const {GLTFLoader}=await import('three/addons/loaders/GLTFLoader.js');
-  const {MeshoptDecoder}=await import('three/addons/libs/meshopt_decoder.module.js');
-  const {RoomEnvironment}=await import('three/addons/environments/RoomEnvironment.js');
+  const modelP=fetchModel();modelP.catch(()=>{});   // download the model while the modules load; errors surface at loadModel below
+  const [THREE,{GLTFLoader},{MeshoptDecoder},{RoomEnvironment}]=await Promise.all([import('three'),import('three/addons/loaders/GLTFLoader.js'),
+    import('three/addons/libs/meshopt_decoder.module.js'),import('three/addons/environments/RoomEnvironment.js')]);
 
   const renderer=new THREE.WebGLRenderer({canvas,antialias:!small,alpha:true,powerPreference:'high-performance'});
   renderer.setPixelRatio(Math.min(devicePixelRatio,small?1.5:1.75));
@@ -243,7 +243,7 @@ async function start(){
     mat.customProgramCacheKey=()=>'rv-'+key;}
 
   const loader=new GLTFLoader();loader.setMeshoptDecoder(MeshoptDecoder);
-  const gltf=await loadModel(loader).catch(err=>{loadTxt.textContent='تعذّر تحميل الموديل. أعد تحميل الصفحة للمحاولة مرة أخرى.';throw err});
+  const gltf=await loadModel(loader,modelP).catch(err=>{loadTxt.textContent='تعذّر تحميل الموديل. أعد تحميل الصفحة للمحاولة مرة أخرى.';throw err});
   const model=gltf.scene;scene.add(model);window.__scene=scene;model.updateMatrixWorld(true);
 
   const boxes={};const box=new THREE.Box3();
@@ -378,11 +378,14 @@ async function start(){
 }
 
 /* model source: base64 text next to the page (the host does not serve .glb) */
-async function loadModel(loader){
-  const url=small?CFG.mobile:CFG.desktop;const expected=small?CFG.mobileSize:CFG.desktopSize;
-  const r=await fetch(url);if(!r.ok)throw new Error(r.status);const rd=r.body.getReader();const parts=[];let got=0;
-  for(;;){const {done,value}=await rd.read();if(done)break;parts.push(value);got+=value.length;const f=Math.min(1,got/expected);loadBar.style.width=(f*100)+'%';0}
-  const txt=new TextDecoder().decode(await new Blob(parts).arrayBuffer());return parseB64(loader,txt)}
-function parseB64(loader,txt){const bin=atob(txt.trim());const buf=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)buf[i]=bin.charCodeAt(i);
-  return new Promise((res,rej)=>loader.parse(buf.buffer,'',res,rej))}
+async function fetchModel(){
+  const url=small?CFG.mobile:CFG.desktop;const r=await fetch(url);if(!r.ok)throw new Error(r.status);
+  const len=+r.headers.get('content-length');const expected=len>0&&!r.headers.get('content-encoding')?len:(small?CFG.mobileSize:CFG.desktopSize);
+  const rd=r.body.getReader();const parts=[];let got=0;
+  for(;;){const {done,value}=await rd.read();if(done)break;parts.push(value);got+=value.length;const f=Math.min(1,got/expected);loadBar.style.width=(f*100)+'%'}
+  return new TextDecoder().decode(await new Blob(parts).arrayBuffer())}
+async function loadModel(loader,pending){const txt=await (pending||fetchModel());return parseB64(loader,txt)}
+function b64Bytes(txt){if(Uint8Array.fromBase64)return Uint8Array.fromBase64(txt);   // native decoder (Chrome 140+, Firefox 133+, Safari 18.2+)
+  const bin=atob(txt);const buf=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)buf[i]=bin.charCodeAt(i);return buf}
+function parseB64(loader,txt){const buf=b64Bytes(txt.trim());return new Promise((res,rej)=>loader.parse(buf.buffer,'',res,rej))}
 </script>
